@@ -37,29 +37,56 @@ def hash_file(path: Path, full: bool = True) -> str:
             for chunk in iter(lambda: f.read(CHUNK_SIZE), b""):
                 h.update(chunk)
         else:
-            head = f.read(PARTIAL_SIZE)
-            h.update(head)
-            f.seek(-PARTIAL_SIZE, os.SEEK_END)
+            size = f.seek(0, os.SEEK_END)
+            head_size = min(PARTIAL_SIZE, size)
+            f.seek(0)
+            h.update(f.read(head_size))
+            tail_start = max(0, size - PARTIAL_SIZE)
+            f.seek(tail_start)
             h.update(f.read(PARTIAL_SIZE))
     return h.hexdigest()
 
 
-def collect_files(root: Path, verbose: bool = False) -> list[Path]:
+def collect_files(root: Path, exclude: Path | None = None, verbose: bool = False) -> list[Path]:
     files = []
-    for dirpath, _dirs, names in os.walk(root):
+    exclude_resolved = exclude.resolve() if exclude else None
+    for dirpath, dirs, names in os.walk(root):
+        # prune the excluded directory so we never scan moved duplicates again
+        if exclude_resolved:
+            try:
+                dp_resolved = Path(dirpath).resolve()
+            except OSError:
+                dp_resolved = Path(dirpath)
+            if dp_resolved == exclude_resolved or exclude_resolved in dp_resolved.parents:
+                dirs[:] = []
+                continue
+            dirs[:] = [
+                d
+                for d in dirs
+                if not (
+                    (Path(dirpath) / d).resolve() == exclude_resolved
+                    or exclude_resolved in (Path(dirpath) / d).resolve().parents
+                )
+            ]
         for name in names:
             p = Path(dirpath) / name
             if not p.is_file() or p.is_symlink():
                 continue
+            if exclude_resolved:
+                try:
+                    if p.resolve() == exclude_resolved or exclude_resolved in p.resolve().parents:
+                        continue
+                except OSError:
+                    pass
             files.append(p)
             if verbose:
                 print(f"[discover] {p}")
     return files
 
 
-def find_duplicates(root: Path, verbose: bool = False):
+def find_duplicates(root: Path, target_root: Path, verbose: bool = False):
     """Multi-stage duplicate detection: size -> partial hash -> full hash."""
-    files = collect_files(root, verbose=verbose)
+    files = collect_files(root, exclude=target_root, verbose=verbose)
     print(f"[discover done] {len(files)} file(s) found.")
 
     # Stage 1: group by size
@@ -150,6 +177,7 @@ def move_duplicate(src: Path, root: Path, target_root: Path) -> Path:
 
 
 def main() -> int:
+    global MAX_WORKERS
     parser = argparse.ArgumentParser(
         description="Find duplicate files and move newer copies to a target folder."
     )
@@ -160,7 +188,6 @@ def main() -> int:
     parser.add_argument("--workers", type=int, default=MAX_WORKERS, help="Number of parallel hashing workers.")
     args = parser.parse_args()
 
-    global MAX_WORKERS
     MAX_WORKERS = args.workers
 
     script_dir = Path(__file__).resolve().parent
@@ -175,7 +202,7 @@ def main() -> int:
 
     print(f"Scanning: {root}")
     print(f"Workers: {MAX_WORKERS}")
-    groups = find_duplicates(root, verbose=args.verbose)
+    groups = find_duplicates(root, target_root, verbose=args.verbose)
 
     if not groups:
         print("No duplicates found.")

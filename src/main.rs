@@ -17,7 +17,7 @@ const PARTIAL_SIZE: u64 = 4 * 1024; // 4 KiB head + tail pre-check
 #[command(author, version, about = "Find duplicate files and move newer copies to a target folder.", long_about = None)]
 struct Args {
     /// Folder to scan (default: folder of this executable).
-    #[arg(value_name = "ROOT")]
+    #[arg(short = 'r', long = "root", value_name = "ROOT")]
     root: Option<PathBuf>,
 
     /// Folder to move newer duplicates into.
@@ -68,11 +68,16 @@ fn hash_file(path: &Path, full: bool) -> Result<String> {
     Ok(format!("{:x}", digest))
 }
 
-fn collect_files(root: &Path, verbose: bool) -> Result<Vec<PathBuf>> {
+fn collect_files(root: &Path, exclude: Option<&Path>, verbose: bool) -> Result<Vec<PathBuf>> {
+    let exclude = exclude.unwrap_or(root);
     let mut files: Vec<PathBuf> = WalkDir::new(root)
         .into_iter()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file() && !e.file_type().is_symlink())
+        .filter(|e| {
+            let p = e.path();
+            p != exclude && !p.starts_with(exclude)
+        })
         .map(|e| e.into_path())
         .collect();
     files.sort();
@@ -84,8 +89,8 @@ fn collect_files(root: &Path, verbose: bool) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn find_duplicates(root: &Path, verbose: bool) -> Result<HashMap<String, Vec<PathBuf>>> {
-    let files = collect_files(root, verbose)?;
+fn find_duplicates(root: &Path, target_root: &Path, verbose: bool) -> Result<HashMap<String, Vec<PathBuf>>> {
+    let files = collect_files(root, Some(target_root), verbose)?;
     let file_count = files.len();
     println!("[discover done] {} file(s) found.", file_count);
 
@@ -216,6 +221,15 @@ fn move_duplicate(src: &Path, root: &Path, target_root: &Path) -> Result<PathBuf
     Ok(dest)
 }
 
+fn move_file(src: &Path, dest: &Path) -> Result<()> {
+    if let Err(_) = fs::rename(src, dest) {
+        // Cross-filesystem fallback: copy then remove source.
+        fs::copy(src, dest)?;
+        fs::remove_file(src)?;
+    }
+    Ok(())
+}
+
 fn format_timestamp(secs: u64) -> String {
     let days = secs / 86400;
     let sec_of_day = secs % 86400;
@@ -262,7 +276,7 @@ fn main() -> Result<()> {
 
     println!("Scanning: {}", root.display());
     println!("Workers: {}", args.workers);
-    let groups = find_duplicates(&root, args.verbose)?;
+    let groups = find_duplicates(&root, &target_root, args.verbose)?;
 
     if groups.is_empty() {
         println!("No duplicates found.");
@@ -311,7 +325,7 @@ fn main() -> Result<()> {
                         .display()
                 );
                 let dest = move_duplicate(dup, &root, &target_root)?;
-                fs::rename(dup, &dest)?;
+                move_file(dup, &dest)?;
                 println!("         -> moved to: {}", dest.display());
             }
             total_moved += 1;
